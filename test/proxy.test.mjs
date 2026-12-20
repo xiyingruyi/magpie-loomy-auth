@@ -311,3 +311,62 @@ test("an empty 200 body is a 502, not an empty answer", async () => {
   const r3 = await f3("https://gateway/v1/chat/completions", { body: '{"model":"m","stream":false,"messages":[]}' })
   expect(r3.status).toBe(502)
 })
+
+// 回归：实测上游在模型限流时直接回 HTTP 429 + OpenAI 形状 {error:{code:429,
+// type:"rate_limit_error", message:"模型服务当前繁忙，请稍候"}}。旧逻辑只认
+// 42900/42901 和「服务繁忙」，把 429 降级成了 400，导致 magpie 终止 failover。
+test("upstream HTTP 429 rate_limit_error stays 429 instead of downgrading to 400", async () => {
+  const upstreamBody = {
+    error: {
+      message: "模型服务当前繁忙，请稍候",
+      type: "rate_limit_error",
+      param: null,
+      code: 429,
+      metadata: { provider_name: "iflytek-spark-loomy-2" },
+    },
+  }
+  const f = makeFetch(base({
+    call: async () => new Response(JSON.stringify(upstreamBody), {
+      status: 429,
+      headers: { "content-type": "application/json; charset=utf-8", "retry-after": "5" },
+    }),
+  }))
+  const res = await f("https://gateway/v1/chat/completions", {
+    body: '{"model":"deepseek-v4.1-flash-1214","stream":true,"messages":[]}',
+  })
+  expect(res.status).toBe(429)
+  expect(res.headers.get("retry-after")).toBe("5")
+  const body = await res.json()
+  expect(body.error.type).toBe("rate_limit_error")
+  expect(body.error.code).toBe(429)
+  expect(body.error.message).toBe("模型服务当前繁忙，请稍候")
+})
+
+test("statusFor and jsonAnswer preserve upstream 429/5xx and busy wording", async () => {
+  expect(statusFor("429", "模型服务当前繁忙，请稍候")).toBe(429)
+  expect(statusFor("503", "upstream overloaded")).toBe(503)
+  expect(statusFor("99999", "模型服务当前繁忙，请稍候")).toBe(502)
+  expect(statusFor("", "busy", { type: "rate_limit_error" })).toBe(429)
+  expect(statusFor("99999", "unknown", { httpStatus: 503 })).toBe(503)
+
+  // 非 200 且未知业务码：保留上游 HTTP 状态，不降成 400
+  const f503 = makeFetch(base({
+    call: async () => new Response(JSON.stringify({ error: { message: "overload", code: 99999 } }), {
+      status: 503,
+      headers: { "content-type": "application/json" },
+    }),
+  }))
+  const r503 = await f503("https://gateway/v1/chat/completions", { body: '{"model":"m","messages":[]}' })
+  expect(r503.status).toBe(503)
+  expect((await r503.json()).error.message).toBe("overload")
+
+  // HTTP 200 里塞了无 code 的 OpenAI error 对象：按 error.type 映射，不当成正常 completion
+  const f200Err = makeFetch(base({
+    call: async () => new Response(JSON.stringify({ error: { message: "模型服务当前繁忙，请稍候", type: "rate_limit_error" } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }),
+  }))
+  const r200Err = await f200Err("https://gateway/v1/chat/completions", { body: '{"model":"m","messages":[]}' })
+  expect(r200Err.status).toBe(429)
+})
