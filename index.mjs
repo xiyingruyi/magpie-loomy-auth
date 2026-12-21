@@ -3,77 +3,68 @@
 // magpie / OpenCode 会把**每一个导出的函数**都当成一个插件去加载，所以这里
 // 只导出插件工厂一个函数；其余都经由 `_internal` 暴露（给测试用）。
 
-import { ID, NAME, NPM, MODEL_BASE, FALLBACK_MODELS } from "./lib/constants.mjs"
-import { gatewayJson, SignedOut } from "./lib/http.mjs"
+import { ID, NAME, NPM, MODEL_BASE, FALLBACK_MODELS, OK, AUTH_CODES } from "./lib/constants.mjs"
+import { gatewayJson, SignedOut, codeOf, messageOf } from "./lib/http.mjs"
 import { makeBase, normalizePhone, maskPhone, sendCode, checkCode } from "./lib/login.mjs"
-import { modelsFromCatalog, configModelsFrom } from "./lib/models.mjs"
-import { makeFetch } from "./lib/proxy.mjs"
-import { makeCheckin } from "./lib/checkin.mjs"
-import { usageOf } from "./lib/usage.mjs"
+import { modelsFromCatalog, configModelsFrom, fellBack } from "./lib/models.mjs"
+import { makeFetch, retryableRefusal, bodyCapRefusal } from "./lib/proxy.mjs"
+import { makeCheckin, businessDate, NO_WEB_SESSION } from "./lib/checkin.mjs"
+import { usageOf, totalOf } from "./lib/usage.mjs"
+import { prefersTagFormat } from "./lib/thinking.mjs"
+import {
+  webSessionOf,
+  pastedName,
+  parseLoomyImportText,
+  IMPORT_FROM,
+  sameAccount,
+  clientHeaders,
+  chatHeaders,
+  deviceId,
+  installDevice,
+  resetInstallDevice,
+} from "./lib/client.mjs"
 import { ONBOARDING_TASKS, ONBOARDING_TOTAL, settledOf, SETTLED_FIELD, DAILY_QUOTA_FIELD, dailyQuotaOf } from "./lib/onboarding.mjs"
 
-// 每个账号的模型能力表：模型清单拉下来时填，请求管线按 model id 查。
-// 键是 `${accountKey}:${modelId}`，accountKey 取 auth 的 accountId。
 const profiles = new Map()
 
-// 账号 → session。Loomy 的 session 只有一种来源（短信登录 / 手动粘贴），
-// 存在 access 里；refresh 恒为空 —— 上游没有续期接口。
 const sessionOf = (auth) => (auth?.type === "oauth" ? auth.access : auth?.key) ?? ""
-const profileKey = (auth, model) => `${auth?.accountId ?? auth?.userId ?? ""}:${model}`
+const profileKey = (auth, model) => `${auth?.userId ?? auth?.uid ?? auth?.accountId ?? ""}:${model}`
 const profileOf = (auth) => (model) => profiles.get(profileKey(auth, model))
 
 const accountLabel = (auth) => auth?.accountId || auth?.name || ""
 
-// 登录失败也要包成一个「完整流程」：magpie 的 authorize 会丢掉 type/error，
-// 只留 {url, instructions, method}，然后照样去调 callback。直接 return
-// {type:"failed"} 的结果是一个没有 callback 的流程，报出来的是
-// `s.a.callback is not a function`，真正的原因反而看不见。
 const failedFlow = (error) => ({
   url: "",
   instructions: "",
-  // 不是 "code"：magpie 不会去读验证码，直接调一次 callback 拿结果
   method: "auto",
   callback: async () => ({ type: "failed", error: String(error) }),
 })
 
-// 粘贴 session 时的那次校验单独给一个更长的预算：上游对**无效**会话不会立刻
-// 回绝，实测同一个接口正常 1s、忙的时候十几秒。用默认的 20s 会把「上游慢」
-// 说成「你的 session 有问题」，那是两个完全不同的结论。
 const PASTE_CHECK_TIMEOUT = 45_000
 const isTimeout = (e) =>
   e?.name === "TimeoutError" || e?.name === "AbortError" || /timed out|timeout|超时/i.test(String(e?.message ?? ""))
 
-// 模型目录的短缓存。
-//
-// magpie 在**每个**经它转发的请求前都会走一次 info() → provider.models
-// （fetchAs 就是这么调的），钩子里直接问上游等于「每聊一句先问一次模型清单」：
-// 多一次往返、多一份上游额度消耗，也多一个失败点。上游清单变化很慢，magpie
-// 自己也是每小时才重新列一次，缓存几分钟看不出差别。
-//
-// 按 session 分桶：不同账号能用的模型可能不同，共用一份缓存会串号。
+// 模型目录 5 分钟短缓存（按 session 分桶），避免 magpie 每次转发前都重复打 /models。
 const CATALOG_TTL = 5 * 60 * 1000
-const catalogs = new Map() // session → { base, at, models }
+const catalogs = new Map() // session -> { base, at, models }
 
-async function liveCatalog(session, { now = Date.now(), call } = {}) {
+async function liveCatalog(session, { now = Date.now(), call, existing } = {}) {
   const base = MODEL_BASE()
   const hit = catalogs.get(session)
   if (hit && hit.base === base && now - hit.at < CATALOG_TTL) return hit.models
   const payload = await gatewayJson("GET", "/api/v1/models", session, {
-    // 清单接口成功时不一定带业务码，见 lib/http.mjs
     allowMissingCode: true,
     ...(call ? { call } : {}),
   })
   const entries = Array.isArray(payload?.data) ? payload.data : []
   if (!entries.length) return null
-  const models = modelsFromCatalog(entries, ID)
+  const models = modelsFromCatalog(entries, ID, existing)
   if (!Object.keys(models).length) return null
-  // 只缓存读成功的结果；失败留空，下一次重新问
   if (catalogs.size > 8) catalogs.clear()
   catalogs.set(session, { base, at: now, models })
   return models
 }
 
-// 一次性的新手任务开关：magpie 的 provider 级开关（auth.options），默认关。
 const onboardingOn = ({ magpie } = {}) => {
   try {
     return magpie?.option?.(ID, "onboarding") === true
@@ -82,22 +73,39 @@ const onboardingOn = ({ magpie } = {}) => {
   }
 }
 
+const WEB_SESSION_PROMPT = {
+  type: "password",
+  key: "webSession",
+  message: "网页会话 loomy_web_session（可选，每日签到要用：loomy.xunfei.cn 网页登录后从浏览器 Cookie 复制）",
+  required: false,
+  validate: (v) => (!String(v ?? "").trim() || webSessionOf(v) ? undefined : "这不像 loomy_web_session 的值：只填 Cookie 里它的值"),
+}
+
+function webSessionInput(inputs) {
+  const raw = String(inputs?.webSession ?? "").trim()
+  if (!raw) return { session: "" }
+  const session = webSessionOf(raw)
+  return session ? { session } : { error: "这不像 loomy_web_session 的值：只填 Cookie 里它的值" }
+}
+
 export async function LoomyAuthPlugin({ client, magpie } = {}) {
-  // 把「账号 + 结算标记」写回 magpie。client.auth.set 只写不合并，所以要把
-  // 原账号整体带上。
   const settle = async (auth) => {
     if (!client?.auth?.set || !auth) return
     await client.auth.set({ path: { id: ID }, body: { ...auth, [SETTLED_FIELD]: true } })
   }
 
-  // 记住每日赠送额度（签到接口唯一会给的两个字段之一）。只是缓存：既没有
-  // client 也照常签到。
   const rememberQuota = async (auth, quota) => {
     if (!client?.auth?.set || !auth) return
     await client.auth.set({ path: { id: ID }, body: { ...auth, [DAILY_QUOTA_FIELD]: quota } })
   }
 
-  const checkin = makeCheckin({ sessionOf, settledOf, settle, rememberQuota, onboardingOn: () => onboardingOn({ magpie }) })
+  const checkin = makeCheckin({
+    sessionOf,
+    settledOf,
+    settle,
+    rememberQuota,
+    onboardingOn: () => onboardingOn({ magpie }),
+  })
 
   return {
     config(config) {
@@ -115,14 +123,8 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
     auth: {
       provider: ID,
 
-      // Loomy 没有续期接口：session 14 天，到期只能重新登录。
-      // 不导出 refresh → magpie 不会尝试续期（renewAt 需要 expires>0 且插件有
-      // refresh）。
-
       methods: [
         {
-          // 必须是 oauth：api 类型会让 magpie 强制从 stdin 读一个 key，
-          // 而这条路不需要任何输入。
           type: "oauth",
           label: "手机验证码登录（SMS sign-in）",
           prompts: [
@@ -132,29 +134,22 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
               message: "手机号（中国大陆 11 位）",
               validate: (v) => (normalizePhone(v) ? undefined : "请填写 11 位中国大陆手机号"),
             },
+            WEB_SESSION_PROMPT,
           ],
           async authorize(inputs) {
             const phone = normalizePhone(inputs?.phone)
-            // 走到这里说明校验没拦住（CLI 不跑 prompts[].validate）。**不能**在这里
-            // 直接 return {type:"failed"}：magpie 的 authorize 只取
-            // {url, instructions, method} 三个字段，type/error 会被丢掉，然后它
-            // 照旧去调 callback —— 于是变成一个「没有 callback」的流程，报的是
-            // `s.a.callback is not a function`，用户永远看不到原因。失败也要包成
-            // 一个带 callback 的流程，让原因从 callback 里出来。
             if (!phone) return failedFlow("请填写 11 位中国大陆手机号")
-            // 现在就把验证码发出去；用户接下来输入的 6 位码完成这次登录
+            const web = webSessionInput(inputs)
+            if (web.error) return failedFlow(web.error)
             let msgid
             try {
               ;({ msgid } = await sendCode(phone))
             } catch (e) {
               return failedFlow(
-                isTimeout(e)
-                  ? "发验证码超时：Loomy 这次响应太慢，请再试一次"
-                  : String(e?.message ?? e),
+                isTimeout(e) ? "发验证码超时：Loomy 这次响应太慢，请再试一次" : String(e?.message ?? e),
               )
             }
             return {
-              // url 留空：不需要打开任何页面，magpie 直接进入输入验证码这一步
               url: "",
               instructions: `验证码已发送到 ${maskPhone(phone)}，请在这里输入收到的 6 位验证码。`,
               method: "code",
@@ -162,18 +157,21 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
                 const mcode = String(code ?? "").trim()
                 if (!/^\d{6}$/.test(mcode)) return { type: "failed", error: "请输入 6 位数字验证码" }
                 try {
-                  const { session, userId, expires } = await checkCode({ phone, mcode, msgid })
+                  const { session, userId } = await checkCode({ phone, mcode, msgid })
+                  const now = Date.now()
                   return {
                     type: "success",
-                    // Loomy 没有续期接口：refresh 恒为空、expires 交给 magpie 只为
-                    // 显示「这个账号 14 天后要重登」，插件没有 auth.refresh 所以
-                    // 它不会去续期。
                     refresh: "",
                     access: session,
-                    expires,
+                    // 不再硬猜 14 天到期（实测常超过 14 天仍可用，写死会让宿主提前标过期）；
+                    // 用 signedInAt 记录登录日期供失效提示使用。
+                    expires: 0,
+                    signedInAt: now,
                     accountId: maskPhone(phone),
+                    ...(userId ? { uid: userId } : {}),
                     userId,
                     source: "sms",
+                    ...(web.session ? { webSession: web.session } : {}),
                   }
                 } catch (e) {
                   return { type: "failed", error: String(e?.message ?? e) }
@@ -184,29 +182,42 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
         },
         {
           type: "oauth",
-          label: "手动粘贴 session（Paste token）",
+          label: "手动粘贴 session 或 JSON（Paste token / JSON）",
           prompts: [
             {
               type: "text",
               key: "session",
-              message: "session（请求里 token 头的值，14 天有效）",
+              message: "session（token 头的值）或单个账号 JSON（auth-session.json / dsh-connect-loomy）",
               validate: (v) => (String(v ?? "").trim() ? undefined : "必填"),
             },
+            WEB_SESSION_PROMPT,
           ],
-          // 不打开任何页面：method 不是 "code"，magpie 直接调一次 callback 收尾
-          // （CLI 是 plugin.Finish，窗口是它的 SignIn 驱动），所以结果必须从
-          // callback 里 return —— 从 authorize 直接 return 一个 success 会被丢掉，
-          // 然后它去调不存在的 callback。
-          async authorize(inputs) {
-            const session = String(inputs?.session ?? "").trim()
+          async authorize(inputs, ctx) {
+            const raw = String(inputs?.session ?? "").trim()
+            if (!raw) return failedFlow("session 必填")
+            const web = webSessionInput(inputs)
+            if (web.error) return failedFlow(web.error)
+            let parsed = null
+            if (raw.startsWith("{") || raw.startsWith("[")) {
+              const got = parseLoomyImportText(raw)
+              if (got.error) return failedFlow(got.error)
+              if (got.entries.length > 1) {
+                return failedFlow(`这段 JSON 包含 ${got.entries.length} 个账号，请使用「从文件导入账号…」一次批量导入`)
+              }
+              parsed = got.entries[0]
+            }
+            const session = parsed ? parsed.session : raw
+            const was = ctx?.account
+            const keepWeb =
+              !web.session && !parsed?.webSession && was?.webSession && sameAccount(was, { access: session, userId: parsed?.userId })
+                ? was.webSession
+                : ""
+            const webSession = web.session || parsed?.webSession || keepWeb
             return {
               url: "",
-              instructions: "正在校验这个 session……",
+              instructions: parsed ? `正在校验账号 JSON（${parsed.accountId}）……` : "正在校验这个 session……",
               method: "auto",
               callback: async () => {
-                if (!session) return { type: "failed", error: "session 必填" }
-                // 先验证一次：粘错一个字符的话，magpie 会得到一次「看起来登录成功、
-                // 实际每次请求 401」的账号。这里花一次 GET /models 确认可用。
                 try {
                   await gatewayJson("GET", "/api/v1/models", session, {
                     allowMissingCode: true,
@@ -216,17 +227,17 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
                     type: "success",
                     refresh: "",
                     access: session,
-                    // 粘贴的 session 不知道签发时间，无法推算到期点（14 天）。给 0：
-                    // magpie 因此不会尝试续期，账号一直可用到上游拒绝为止。
-                    expires: 0,
-                    accountId: "手动粘贴",
-                    source: "manual",
+                    expires: parsed?.expires || 0,
+                    ...(parsed?.signedInAt ? { signedInAt: parsed.signedInAt } : {}),
+                    accountId: parsed ? parsed.accountId : pastedName(session),
+                    ...(parsed?.userId ? { uid: parsed.userId, userId: parsed.userId } : {}),
+                    source: parsed ? "json" : "manual",
+                    ...(webSession ? { webSession } : {}),
                   }
                 } catch (e) {
                   if (e instanceof SignedOut || e?.signIn === "expired") {
                     return { type: "failed", error: "这个 session 已失效，或者复制得不完整" }
                   }
-                  // 超时不等于失效：别让用户因为上游慢就以为 session 坏了
                   if (isTimeout(e)) {
                     return { type: "failed", error: "校验超时：Loomy 这次响应太慢，session 本身可能没问题，再试一次" }
                   }
@@ -236,9 +247,37 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
             }
           },
         },
+        {
+          type: "oauth",
+          label: "只更新网页会话（Web session only）",
+          prompts: [
+            {
+              ...WEB_SESSION_PROMPT,
+              message: "网页会话 loomy_web_session（loomy.xunfei.cn 网页登录后从浏览器 Cookie 复制）",
+              required: true,
+              validate: (v) => (webSessionOf(v) ? undefined : "这不像 loomy_web_session 的值：只填 Cookie 里它的值"),
+            },
+          ],
+          async authorize(inputs, ctx) {
+            const web = webSessionInput(inputs)
+            if (web.error || !web.session) return failedFlow(web.error || "请填写网页会话 loomy_web_session")
+            const was = ctx?.account
+            if (was?.type !== "oauth" || !was.access) {
+              return failedFlow(
+                "这个方式只给已登录的 Loomy 账号换网页会话：请在 magpie 这个账号那一行的 ⋯ › 重新登录 里选它；新账号请用短信或粘贴 session 登录",
+              )
+            }
+            const { type: _type, ...kept } = was
+            return {
+              url: "",
+              instructions: "已取到新的网页会话，确认即保存到这个账号。",
+              method: "auto",
+              callback: async () => ({ ...kept, type: "success", webSession: web.session }),
+            }
+          },
+        },
       ],
 
-      // provider 开关（magpie 的 auth.options）：默认全部关闭
       options: [
         {
           key: "onboarding",
@@ -250,10 +289,59 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
         },
       ],
 
+      same: sameAccount,
+      importFrom: IMPORT_FROM.en,
+      importFroms: IMPORT_FROM.froms,
+      async import(texts, { signal } = {}) {
+        const files = Array.isArray(texts) ? texts : [texts]
+        const results = []
+        const seenSessions = new Set()
+        for (const text of files) {
+          const parsed = parseLoomyImportText(text)
+          if (parsed.error) {
+            results.push({ type: "failed", error: parsed.error })
+            continue
+          }
+          for (const entry of parsed.entries) {
+            if (seenSessions.has(entry.session)) continue
+            seenSessions.add(entry.session)
+            try {
+              const payload = await gatewayJson("GET", "/api/v1/models", entry.session, {
+                allowMissingCode: true,
+                timeout: PASTE_CHECK_TIMEOUT,
+                ...(signal ? { signal } : {}),
+              })
+              const code = codeOf(payload)
+              if (AUTH_CODES.has(code)) {
+                results.push({ type: "failed", accountId: entry.accountId, error: `Loomy 登录态已失效（${messageOf(payload) || `code=${code}`}）` })
+                continue
+              }
+              if (code && code !== OK) {
+                results.push({ type: "failed", accountId: entry.accountId, error: `Loomy 校验失败（${messageOf(payload) || `code=${code}`}）` })
+                continue
+              }
+            } catch (e) {
+              if (signal?.aborted) throw e
+              results.push({ type: "failed", accountId: entry.accountId, error: String(e?.message ?? e) })
+              continue
+            }
+            results.push({
+              type: "success",
+              refresh: "",
+              access: entry.session,
+              expires: entry.expires,
+              ...(entry.signedInAt ? { signedInAt: entry.signedInAt } : {}),
+              accountId: entry.accountId,
+              ...(entry.userId ? { uid: entry.userId, userId: entry.userId } : {}),
+              source: "import",
+              ...(entry.webSession ? { webSession: entry.webSession } : {}),
+            })
+          }
+        }
+        return results
+      },
+
       async loader(getAuth) {
-        // 这里只给 magpie 一个「看起来已登录」的信号；真正的 session 由
-        // fetch 每次现取（见 lib/proxy.mjs），因此这里失败也不影响已登录的
-        // 账号继续工作。
         let session = ""
         try {
           session = String(sessionOf(await getAuth()) ?? "").trim()
@@ -263,9 +351,7 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
         if (!session) return {}
         return {
           baseURL: MODEL_BASE(),
-          // 上游不认这个 key（fetch 自己会带上 token 头），但 magpie 要求非空
           apiKey: session,
-          // fetch 每次请求现取 auth，能力表也按那次请求的账号查
           fetch: makeFetch({ getAuth, sessionOf, profileOf, call: fetch }),
         }
       },
@@ -288,30 +374,30 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
         const session = String(sessionOf(auth) ?? "").trim()
         if (!session) return provider.models
         try {
-          const live = await liveCatalog(session)
-          if (!live) return provider.models
-          // 能力表按账号记（请求管线按 `${accountId}:${model}` 查），缓存命中时
-          // 也要写：这份表是「谁在问」的事，不是「上游说了什么」的事
+          const live = await liveCatalog(session, { existing: provider.models })
+          if (!live) return fellBack({ ...(provider.models ?? {}) })
           for (const [id, m] of Object.entries(live)) {
             profiles.set(profileKey(auth, id), {
               reasoning: m.capabilities.reasoning,
-              tagImages: /deepseek/i.test(id),
+              tagImages: prefersTagFormat(id),
             })
           }
-          // 实时清单覆盖同名条目；用户自己加过的其它模型保留
-          return { ...(provider.models ?? {}), ...live }
+          // 清理上游已下线的静态占位模型（Loomy 对下线 ID 不报错而是静默降级为 spark-x2.6-low），
+          // 保留 auto 与用户自己在配置里添加的自定义模型。
+          const out = { ...(provider.models ?? {}), ...live }
+          for (const id of Object.keys(FALLBACK_MODELS)) {
+            if (id !== "auto" && !(id in live)) delete out[id]
+          }
+          return out
         } catch (e) {
-          // 登录失效要让账号被标记；其余故障保留原清单
           if (e?.signIn === "expired") throw e
-          return provider.models
+          return fellBack({ ...(provider.models ?? {}) })
         }
       },
     },
   }
 }
 
-// 给测试用。注意：magpie 会把每个导出的函数当成插件，所以这里只导出常量与
-// 非函数之外的对象；函数通过这个对象间接拿到，不会被当成插件。
 export const _internal = {
   ID,
   NAME,
@@ -322,11 +408,26 @@ export const _internal = {
   maskPhone,
   modelsFromCatalog,
   configModelsFrom,
+  fellBack,
   makeFetch,
   makeCheckin,
   usageOf,
+  totalOf,
   liveCatalog,
   failedFlow,
   catalogs,
   dailyQuotaOf,
+  webSessionOf,
+  pastedName,
+  parseLoomyImportText,
+  sameAccount,
+  clientHeaders,
+  chatHeaders,
+  deviceId,
+  installDevice,
+  resetInstallDevice,
+  businessDate,
+  NO_WEB_SESSION,
+  retryableRefusal,
+  bodyCapRefusal,
 }

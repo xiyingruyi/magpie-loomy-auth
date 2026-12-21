@@ -56,25 +56,35 @@ test("a model without reasoning declares no variants", () => {
   expect(m.capabilities.reasoning).toBe(false)
 })
 
-// 生图模型不该出现在清单里：唯一入口是 images API，magpie 不替插件账号转发，
-// chat 端点对它们一律 404（实测三个都是「该模型暂未开放」）。
-test("an image-generation model is not offered at all", () => {
+// 生图与视频模型如实产出，output 对应 image / video 且关闭 toolcall。
+test("image and video models are kept with proper output modalities and toolcall=false", () => {
   const m = runtimeModel({
     id: "hy-image",
     type: "image",
     capabilities: { reasoning: false, vision: true, function_calling: false, input_modalities: ["text", "image"], output_modalities: ["image"] },
   }, "loomy")
-  // 解析本身仍然如实（output 只有 image）
   expect(m.capabilities.output.image).toBe(true)
   expect(m.capabilities.output.text).toBe(false)
   expect(m.capabilities.toolcall).toBe(false)
-  // 但清单里没有它
-  const list = modelsFromCatalog([{ id: "hy-image", type: "image" }, { id: "text-model" }], "loomy")
-  expect(Object.keys(list)).toEqual(["text-model"])
-  // type=image 但没给 output_modalities 也按出图处理
-  expect(modelsFromCatalog([{ id: "img2", type: "image", capabilities: { vision: true } }], "loomy")).toEqual({})
-  // config 的扁平形状同理
-  expect(configModelsFrom([{ id: "hy-image", type: "image" }, { id: "text-model", name: "T" }])).toHaveProperty(["text-model"])
+
+  const list = modelsFromCatalog([
+    { id: "hy-image", type: "image" },
+    { id: "seedance-2.0", type: "video", input_modalities: ["text", "image"] },
+    { id: "text-model" },
+  ], "loomy")
+  expect(Object.keys(list)).toEqual(["hy-image", "seedance-2.0", "text-model"])
+  expect(list["hy-image"].capabilities.output.image).toBe(true)
+  expect(list["seedance-2.0"].capabilities.output.video).toBe(true)
+  expect(list["seedance-2.0"].capabilities.input.image).toBe(true)
+  expect(list["seedance-2.0"].capabilities.toolcall).toBe(false)
+
+  // 扁平 input_modalities 只补不减：不剥夺已有模型的 image 能力（如 qwen-3.8-max）
+  const kept = modelsFromCatalog(
+    [{ id: "qwen-3.8-max", type: "chat", input_modalities: ["text"] }],
+    "loomy",
+    { "qwen-3.8-max": { capabilities: { input: { text: true, image: true } } } },
+  )
+  expect(kept["qwen-3.8-max"].capabilities.input.image).toBe(true)
 })
 
 // 实测：上游的 `auto`（自动 · 均衡）条目连 capabilities 都没有，它会路由到

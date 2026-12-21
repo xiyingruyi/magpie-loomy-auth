@@ -45,10 +45,13 @@ test("nothing else in the body is touched", () => {
   expect(b.reasoning_effort).toBe("xhigh")
 })
 
-test("deepseek models read images as markers", () => {
+test("only legacy deepseek-v4-flash(-0731) reads images as markers; V4.1-Flash and -1017 keep image_url", () => {
   expect(prefersTagFormat("deepseek-v4-flash")).toBe(true)
-  expect(prefersTagFormat("DeepSeek-V4.1-Flash")).toBe(true)
-  expect(prefersTagFormat("deepseek-r1")).toBe(true)
+  expect(prefersTagFormat("deepseek-v4-flash-0731")).toBe(true)
+  expect(prefersTagFormat("loomy/deepseek-v4-flash-0731")).toBe(true)
+  expect(prefersTagFormat("DeepSeek-V4.1-Flash")).toBe(false)
+  expect(prefersTagFormat("deepseek-v4-flash-1017")).toBe(false)
+  expect(prefersTagFormat("deepseek-r1")).toBe(false)
   expect(prefersTagFormat("glm-5.3-flash")).toBe(false)
   expect(prefersTagFormat("spark-x")).toBe(false)
   expect(prefersTagFormat(undefined)).toBe(false)

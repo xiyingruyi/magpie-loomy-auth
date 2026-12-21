@@ -1,7 +1,7 @@
 {
   "name": "magpie-loomy-auth",
-  "version": "0.2.3",
-  "description": "magpie provider plugin for Loomy (讯飞 · loomyad.xunfei.cn): SMS sign-in, models, chat, points and magpie's native daily check-in (每日首登赠送积分 / 新手任务)",
+  "version": "0.3.0",
+  "description": "magpie provider plugin for Loomy (讯飞 · loomyad.xunfei.cn): SMS/JSON sign-in & import, Loomy 2.0 client headers, chat/image/video, dual-wallet usage, web daily check-in and optional onboarding tasks",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

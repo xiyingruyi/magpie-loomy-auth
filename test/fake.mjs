@@ -27,6 +27,11 @@ export function fakeLoomy({ phone = "13800138000" } = {}) {
     smsSent: null,
     logins: 0,
     chatCalls: [],
+    drawCalls: [],
+    videoTasks: new Map(),
+    webCheckinCalls: [],
+    webCookie: "web-sess-1",
+    webCheckinStatus: 200,
     firstLoginCalls: 0,
     recordsReads: 0,
     recordsVersions: [], // 每次积分读命中的入口，按顺序
@@ -56,6 +61,11 @@ export function fakeLoomy({ phone = "13800138000" } = {}) {
       state.smsSent = null
       state.logins = 0
       state.chatCalls = []
+      state.drawCalls = []
+      state.videoTasks.clear()
+      state.webCheckinCalls = []
+      state.webCookie = "web-sess-1"
+      state.webCheckinStatus = 200
       state.firstLoginCalls = 0
       state.recordsReads = 0
       state.recordsVersions = []
@@ -149,7 +159,18 @@ export function fakeLoomy({ phone = "13800138000" } = {}) {
       }
       if (url.pathname === "/api/v1/chat/completions") {
         const ct = req.headers.get("content-type") ?? ""
-        state.lastChatHeaders = { contentType: ct, token: req.headers.get("token"), bearer: req.headers.get("authorization") }
+        state.lastChatHeaders = {
+          contentType: ct,
+          token: req.headers.get("token"),
+          bearer: req.headers.get("authorization"),
+          client: req.headers.get("x-loomy-client"),
+          kernel: req.headers.get("x-loomy-kernel"),
+          deviceId: req.headers.get("x-loomy-device-id"),
+          traceparent: req.headers.get("traceparent"),
+          turnId: req.headers.get("turnid"),
+          chatid: req.headers.get("chatid"),
+          msgid: req.headers.get("msgid"),
+        }
         if (!/charset\s*=\s*"?utf-8/i.test(ct)) return json(400, { code: "100009", desc: "content-type must name utf-8" })
         const body = await req.json().catch(() => ({}))
         state.chatCalls.push({ body })
@@ -192,6 +213,26 @@ export function fakeLoomy({ phone = "13800138000" } = {}) {
               "data: [DONE]\n\n",
             ]
         return new Response(chunks.join(""), { headers: { "content-type": "text/event-stream" } })
+      }
+      if (url.pathname === "/api/v1/images/generations") {
+        const body = await req.json().catch(() => ({}))
+        state.drawCalls.push({ body, client: req.headers.get("x-loomy-client"), purpose: req.headers.get("x-loomy-request-purpose") })
+        return json(200, { created: 1700000000, data: [{ url: "https://cdn.example.com/img.png" }], points_consumed: 110 })
+      }
+      if (url.pathname === "/api/v1/videos" && req.method === "POST") {
+        const body = await req.json().catch(() => ({}))
+        const id = `video-${state.videoTasks.size + 1}`
+        const task = { id, status: "queued", model: body.model, seconds: body.seconds ?? 5 }
+        state.videoTasks.set(id, task)
+        return json(200, task)
+      }
+      const vidMatch = /^\/api\/v1\/videos\/([^/]+)(\/content)?$/.exec(url.pathname)
+      if (vidMatch && req.method === "GET") {
+        const id = decodeURIComponent(vidMatch[1])
+        const task = state.videoTasks.get(id)
+        if (!task) return json(404, { code: "100003", desc: "not found" })
+        if (vidMatch[2]) return new Response("FAKE_MP4_BYTES", { status: 200, headers: { "content-type": "video/mp4" } })
+        return json(200, task)
       }
       if (url.pathname === "/api/v1/points/first-login") {
         state.firstLoginCalls++
@@ -260,5 +301,43 @@ export function fakeLoomy({ phone = "13800138000" } = {}) {
     },
   })
 
-  return { account, gateway, state, accountUrl: `http://127.0.0.1:${account.port}`, gatewayUrl: `http://127.0.0.1:${gateway.port}` }
+  const web = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url)
+      if (url.pathname === "/api/workspace/points/daily-check-in" && req.method === "POST") {
+        const cookie = req.headers.get("cookie") ?? ""
+        const body = await req.json().catch(() => ({}))
+        state.webCheckinCalls.push({ cookie, body })
+        if (state.webCheckinStatus === 302) {
+          return new Response("", { status: 302, headers: { location: "https://loomy.xunfei.cn/login" } })
+        }
+        if (cookie !== `loomy_web_session=${state.webCookie}`) {
+          return json(401, { error: { code: "UNAUTHORIZED", message: "网页会话已过期" } })
+        }
+        return json(200, {
+          success: true,
+          data: {
+            dailyCheckIn: {
+              status: "claimed",
+              businessDate: body.businessDate,
+              amount: state.dailyQuota,
+              resetsAt: "2026-12-22T16:00:00.000Z",
+            },
+          },
+        })
+      }
+      return json(404, { error: "not found" })
+    },
+  })
+
+  return {
+    account,
+    gateway,
+    web,
+    state,
+    accountUrl: `http://127.0.0.1:${account.port}`,
+    gatewayUrl: `http://127.0.0.1:${gateway.port}`,
+    webUrl: `http://127.0.0.1:${web.port}`,
+  }
 }

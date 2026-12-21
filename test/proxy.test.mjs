@@ -242,20 +242,45 @@ test("a profile lookup that throws does not sink the request", async () => {
   expect(seen.model).toBe("m")
 })
 
-// 上游表达「登录失效」永远是 HTTP 200 + 业务码（实测）。所以真回了 HTTP 403
-// 是**权限拒绝**（模型不可见 / 套餐不含），不能折成 401 把一个健康账号标成
-// lapsed —— 那还会让 magpie 去换账号而不是换模型。
-test("a real HTTP 401 lapses the account, a 403 does not", async () => {
+// HTTP 401/403 只有带着 100002/020002 业务码才算登录失效；
+// 不带的（代理/防火墙拦下或非认证 403）转 502 且带 X-Magpie-Sign-In: kept，绝不把健康账号标失效。
+test("a real HTTP 401 with auth code lapses the account, a bare 401/403 from proxy keeps sign-in", async () => {
   const f401 = makeFetch(base({ call: async () => new Response('{"code":"100002","desc":"登录已失效，请重新登录"}', { status: 401 }) }))
   const r401 = await f401("https://gateway/v1/chat/completions", { body: '{"model":"m","messages":[]}' })
   expect(r401.status).toBe(401)
   expect(r401.headers.get("X-Magpie-Sign-In")).toBe("expired")
 
+  const fProxy401 = makeFetch(base({ call: async () => new Response("Proxy auth required", { status: 401 }) }))
+  const rProxy401 = await fProxy401("https://gateway/v1/chat/completions", { body: '{"model":"m","messages":[]}' })
+  expect(rProxy401.status).toBe(502)
+  expect(rProxy401.headers.get("X-Magpie-Sign-In")).toBe("kept")
+
   const f403 = makeFetch(base({ call: async () => new Response(JSON.stringify({ error: { message: "不支持的模型", code: 40300 } }), { status: 403 }) }))
   const r403 = await f403("https://gateway/v1/chat/completions", { body: '{"model":"m","messages":[]}' })
-  expect(r403.status).toBe(403)
-  expect(r403.headers.get("X-Magpie-Sign-In")).toBeNull()
+  expect(r403.status).toBe(502)
+  expect(r403.headers.get("X-Magpie-Sign-In")).toBe("kept")
   expect((await r403.json()).error.message).toContain("不支持的模型")
+})
+
+test("3 MiB body cap 400 becomes 413 request_too_large, and 内容太长 is reworded", async () => {
+  const huge = "a".repeat(3 * 1024 * 1024)
+  const fCap = makeFetch(base({
+    call: async () => new Response(JSON.stringify({ error: { message: "请求有误，请重试；若多次出现请更新应用版本" } }), { status: 400 }),
+  }))
+  const rCap = await fCap("https://gateway/v1/chat/completions", {
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: huge }] }),
+  })
+  expect(rCap.status).toBe(413)
+  expect((await rCap.json()).error.type).toBe("request_too_large")
+
+  const fLong = makeFetch(base({
+    call: async () => new Response(JSON.stringify({ error: { message: "内容太长了，请精简输入" } }), { status: 400 }),
+  }))
+  const rLong = await fLong("https://gateway/v1/chat/completions", {
+    body: '{"model":"m","messages":[]}',
+  })
+  expect(rLong.status).toBe(400)
+  expect(await rLong.text()).toContain("上下文超出长度限制")
 })
 
 test("a real 401 from upstream is passed on with the lapse mark", async () => {

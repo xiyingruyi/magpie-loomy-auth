@@ -17,18 +17,31 @@ beforeAll(() => {
   fake = fakeLoomy()
   process.env.LOOMY_POINTS_BASE_URL = fake.gatewayUrl
   process.env.LOOMY_XFYUN_BASE_URL = fake.accountUrl
+  process.env.LOOMY_WEB_BASE_URL = fake.webUrl
 })
 
 afterAll(() => {
   fake.account.stop(true)
   fake.gateway.stop(true)
+  fake.web.stop(true)
 })
 
 beforeEach(async () => {
   fake.state.reset()
-  // 模型目录缓存是模块级的，测试之间必须清掉，否则前一个用例的清单会漏过来
   _internal.catalogs.clear()
-  saved = { type: "oauth", access: fake.state.session, refresh: "", expires: 0, accountId: "138****8000", source: "sms" }
+  _internal.resetInstallDevice()
+  saved = {
+    type: "oauth",
+    access: fake.state.session,
+    refresh: "",
+    expires: 0,
+    signedInAt: Date.parse("2026-12-10T04:00:00Z"),
+    accountId: "138****8000",
+    uid: "261014155255771375",
+    userId: "261014155255771375",
+    webSession: fake.state.webCookie,
+    source: "sms",
+  }
   client = { auth: { set: async ({ body }) => setAuth(body) } }
   plugin = await LoomyAuthPlugin({ client })
 })
@@ -51,8 +64,11 @@ describe("sign-in", () => {
     expect(result.type).toBe("success")
     expect(result.access).toBe("sess-1")
     expect(result.refresh).toBe("")
-    expect(result.expires).toBeGreaterThan(Date.now() + 13 * 86400e3)
+    // 不再硬写 14 天到期（防止提前误判过期），改用 signedInAt 记录登录日期
+    expect(result.expires).toBe(0)
+    expect(result.signedInAt).toBeGreaterThan(0)
     expect(result.accountId).toBe("138****8000")
+    expect(result.uid).toBe("261014155255771375")
     expect(result.userId).toBe("261014155255771375")
   })
 
@@ -193,19 +209,43 @@ describe("chat", () => {
 })
 
 describe("checkin", () => {
-  test("the daily grant is pressed and reported", async () => {
+  test("the daily check-in calls the website endpoint with loomy_web_session", async () => {
     const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed")
+    expect(result.outcome).toBe("done")
     expect(result.message).toContain("5000")
-    // dailyBalance 是刷新后的余额，不是奖励：不能当 credit 上报
+    expect(result.until).toBe("2026-12-22T16:00:00.000Z")
     expect(result.credit).toBeUndefined()
-    expect(fake.state.firstLoginCalls).toBe(1)
-    // 新手任务默认不扫（默认关闭）
+    expect(fake.state.webCheckinCalls.length).toBe(1)
+    expect(fake.state.webCheckinCalls[0].cookie).toBe(`loomy_web_session=${fake.state.webCookie}`)
+    expect(fake.state.firstLoginCalls).toBe(0, "不再调用只返回成功但不发积分的网关 first-login")
     expect(fake.state.onboardingQueries).toBe(0)
   })
 
-  test("it never throws — a dead session is ineligible", async () => {
-    saved = { type: "oauth", access: "gone", refresh: "", expires: 0 }
+  test("missing webSession fails cleanly without sending any network request", async () => {
+    saved = { type: "oauth", access: fake.state.session, refresh: "", expires: 0, accountId: "138****8000" }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.message).toContain("loomy_web_session")
+    expect(result.message).toContain("只更新网页会话")
+    expect(fake.state.webCheckinCalls.length).toBe(0)
+  })
+
+  test("expired webSession (401/302) fails check-in without marking gateway sign-in expired", async () => {
+    saved.webSession = "stale-cookie"
+    const r401 = await plugin.auth.checkin(getAuth)
+    expect(r401.outcome).toBe("failed")
+    expect(r401.message).toContain("网页会话")
+    expect(r401.signIn).toBeUndefined()
+
+    fake.state.webCheckinStatus = 302
+    const r302 = await plugin.auth.checkin(getAuth)
+    expect(r302.outcome).toBe("failed")
+    expect(r302.message).toContain("302")
+  })
+
+  test("it never throws — a dead gateway session during onboarding sweep is ineligible", async () => {
+    saved = { type: "oauth", access: "gone", refresh: "", expires: 0, webSession: fake.state.webCookie }
+    plugin = await LoomyAuthPlugin({ client, magpie: { option: () => true } })
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("ineligible")
     expect(result.message).toContain("登录")
@@ -233,15 +273,12 @@ describe("checkin", () => {
     expect(first.credit).toBe(10000)
     expect(first.message).toContain("新手任务")
     expect(fake.state.onboardingCompletes).toBe(8)
-    // 结算标记写回账号
     expect(saved.onboardingSettled).toBe(true)
 
-    // 第二次不再扫描，也不再上报；上游说今天已经处理过 → done
     const queries = fake.state.onboardingQueries
     const completes = fake.state.onboardingCompletes
     const second = await plugin.auth.checkin(getAuth)
     expect(second.outcome).toBe("done")
-    expect(second.message).toContain("今日已领过")
     expect(second.credit).toBeUndefined()
     expect(fake.state.onboardingQueries).toBe(queries)
     expect(fake.state.onboardingCompletes).toBe(completes)
@@ -263,7 +300,7 @@ describe("checkin", () => {
     saved.onboardingSettled = true
     plugin = await LoomyAuthPlugin({ client, magpie: { option: () => true } })
     const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed")
+    expect(result.outcome).toBe("done")
     expect(fake.state.onboardingQueries).toBe(0)
   })
 
@@ -279,9 +316,8 @@ describe("checkin", () => {
     }
     try {
       const result = await plugin.auth.checkin(getAuth)
-      expect(result.outcome).toBe("claimed")
+      expect(result.outcome).toBe("done")
       expect(result.message).toContain("扫描失败")
-      // 没扫描成功就不结算，下一轮再试
       expect(saved.onboardingSettled).toBeUndefined()
     } finally {
       globalThis.fetch = realFetch
@@ -290,16 +326,13 @@ describe("checkin", () => {
 })
 
 describe("models", () => {
-  test("the live catalogue, rates split out of the names", async () => {
+  test("the live catalogue, rates split out of the names, and image models kept with image output", async () => {
     const p = { models: {} }
     const list = await plugin.provider.models(p, { auth: saved })
-    // 生图模型被剔除：插件账号没有可用的生图入口（magpie 不替插件转发
-    // images API，chat 端点对它们一律 404）
-    expect(Object.keys(list)).toEqual(["spark-x", "deepseek-v4-flash", "glm-5.3-flash", "plain"])
+    expect(Object.keys(list)).toEqual(["spark-x", "deepseek-v4-flash", "glm-5.3-flash", "plain", "hy-image"])
     expect(list["spark-x"].name).toBe("Spark X2.5")
     expect(list["spark-x"].rate).toBe("x0.1")
     expect(list["spark-x"].limit).toEqual({ context: 128000, output: 8192 })
-    // 真实上游字段名是 max_output_tokens，没给就 0，不能猜
     expect(list["deepseek-v4-flash"].rate).toBe("x3.0")
     expect(list["deepseek-v4-flash"].limit.output).toBe(0)
     expect(list["glm-5.3-flash"].rate).toBe("x0.8")
@@ -307,8 +340,9 @@ describe("models", () => {
     expect(list["glm-5.3-flash"].capabilities.input.image).toBe(true)
     expect(list["plain"].rate).toBeUndefined()
     expect(list["plain"].name).toBe("No Suffix At All")
-    // 生图模型不在聊天清单里（见上）
-    expect(list["hy-image"]).toBeUndefined()
+    expect(list["hy-image"].capabilities.output.image).toBe(true)
+    expect(list["hy-image"].capabilities.output.text).toBe(false)
+    expect(list["hy-image"].capabilities.toolcall).toBe(false)
   })
 
   // magpie 每个请求前都会问一次 provider.models（fetchAs → info），所以钩子里
@@ -417,40 +451,65 @@ describe("usage", () => {
     expect(over.used).toBe(0)
   })
 
-  // 签到接口是唯一回 dailyQuota 的地方：学到后写回账号，用量页用它。
+  // 签到接口给出当日额度时学到并写回账号，用量页用它。
   test("check-in learns the daily quota and the usage page uses it", async () => {
     fake.state.dailyBalance = 4200
     fake.state.dailyQuota = 6000
     const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed")
+    expect(result.outcome).toBe("done")
     expect(saved.dailyQuota).toBe(6000)
-    // getAuth 每次都重新读 saved，所以用量页自然拿到新值
     const daily = (await plugin.auth.usage(getAuth)).windows.find((w) => w.name === "每日赠送积分")
     expect(daily.limit).toBe(6000)
     expect(daily.amount).toBe(1800)
   })
 
-  test("a second check-in the same day says so, and does not re-scan", async () => {
+  test("a second check-in the same day stays idempotent (done)", async () => {
     const first = await plugin.auth.checkin(getAuth)
-    expect(first.outcome).toBe("claimed")
+    expect(first.outcome).toBe("done")
     const second = await plugin.auth.checkin(getAuth)
     expect(second.outcome).toBe("done")
-    expect(second.message).toContain("今日已领过")
+    expect(second.message).toContain("签到已确认")
   })
 
-  // 回归（对抗审查发现）：client.auth.set 是**替换**不是合并。同一次签到里
-  // 先写 dailyQuota、再写 onboardingSettled 时，后一次用的是开头读到的旧快照，
-  // 会把前一次刚写的字段抹掉。两处都必须把字段补进快照。
+  // 回归：client.auth.set 是替换不是合并；一次签到先后写 dailyQuota 和 onboardingSettled 不能互相抹掉。
   test("one check-in writes both fields, neither clobbers the other", async () => {
-    saved = { type: "oauth", access: fake.state.session, refresh: "", expires: 0, accountId: "138****8000", source: "sms" }
+    saved = {
+      type: "oauth",
+      access: fake.state.session,
+      refresh: "",
+      expires: 0,
+      accountId: "138****8000",
+      webSession: fake.state.webCookie,
+      source: "sms",
+    }
     fake.state.dailyQuota = 6000
     fake.state.dailyBalance = 6000
     plugin = await LoomyAuthPlugin({ client, magpie: { option: () => true } })
     const r = await plugin.auth.checkin(getAuth)
     expect(r.outcome).toBe("claimed")
-    // 最后一次写入之后，两个字段都还在
     expect(saved.dailyQuota).toBe(6000)
     expect(saved.onboardingSettled).toBe(true)
+  })
+
+  test("usage gates on 积分合计 so permanent credits keep routing when daily credits hit 0", async () => {
+    fake.state.dailyBalance = 0
+    fake.state.permanentBalance = 1200
+    const u = await plugin.auth.usage(getAuth)
+    const total = u.windows[0]
+    expect(total.name).toBe("积分合计")
+    expect(total.aside).toBeUndefined()
+    expect(total.used).toBeLessThan(100)
+    expect(total.display).toBe("1200 credits left")
+    expect(total.resetsAt).toBeUndefined()
+    expect(total.runsOut).toBeUndefined()
+    expect(u.windows.find((w) => w.name === "每日赠送积分").aside).toBe(true)
+    expect(u.windows.find((w) => w.name === "永久积分").aside).toBe(true)
+
+    // 有每日剩余时标出 runsOutAt / runsOut 便于智能路由优先花掉
+    fake.state.dailyBalance = 3000
+    const u2 = await plugin.auth.usage(getAuth)
+    expect(u2.windows[0].runsOut).toBe(3000)
+    expect(u2.windows[0].runsOutAt).toBeGreaterThan(Date.now())
   })
 
   // 实测这个上游的积分接口在 2.4s–16s 之间抖，偶发超时。读失败时不该让整块
