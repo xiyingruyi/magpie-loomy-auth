@@ -395,3 +395,90 @@ test("statusFor and jsonAnswer preserve upstream 429/5xx and busy wording", asyn
   const r200Err = await f200Err("https://gateway/v1/chat/completions", { body: '{"model":"m","messages":[]}' })
   expect(r200Err.status).toBe(429)
 })
+
+// ---- 模型 id 校验：上游对不认识的 id 不报错，而是静默回落成 Spark ----
+
+const sseWithModel = (model) => sse([
+  `data: {"id":"c","model":"${model}","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n`,
+  "data: [DONE]\n\n",
+])
+
+test("an unknown model is refused with 400 and the live id list", async () => {
+  const f = makeFetch(base({
+    resolveModel: async () => ({ id: "", available: ["GLM-5.3-Flash", "spark-x2.6"] }),
+  }))
+  const r = await f("https://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3-flash", messages: [] }),
+  })
+  expect(r.status).toBe(400)
+  expect((await r.json()).error.message).toContain("GLM-5.3-Flash")
+})
+
+test("a case-only alias is rewritten to the live id before it goes upstream", async () => {
+  let sent = null
+  const f = makeFetch(base({
+    resolveModel: async (_auth, model) => ({ id: model === "glm-5.3-flash" ? "GLM-5.3-Flash" : model }),
+    call: async (_url, init) => {
+      sent = JSON.parse(init.body)
+      return sseWithModel("GLM-5.3-Flash")
+    },
+  }))
+  const r = await f("https://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }], stream: true }),
+  })
+  expect(r.status).toBe(200)
+  expect(sent.model).toBe("GLM-5.3-Flash")
+})
+
+test("a silent model fallback on the stream is aborted with 502, not passed off as success", async () => {
+  const f = makeFetch(base({
+    resolveModel: async (_auth, model) => ({ id: model }),
+    call: async () => sseWithModel("spark-x2.6"),
+  }))
+  const r = await f("https://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "GLM-5.3-Flash", messages: [{ role: "user", content: "hi" }], stream: true }),
+  })
+  expect(r.status).toBe(502)
+  expect((await r.json()).error.message).toContain("spark-x2.6")
+})
+
+test("a silent model fallback in a merged non-stream answer and plain JSON answer is aborted too", async () => {
+  const fStream = makeFetch(base({
+    resolveModel: async (_auth, model) => ({ id: model }),
+    call: async () => sseWithModel("spark-x2.6"),
+  }))
+  const r1 = await fStream("https://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "GLM-5.3-Flash", messages: [{ role: "user", content: "hi" }], stream: false }),
+  })
+  expect(r1.status).toBe(502)
+
+  const fJson = makeFetch(base({
+    resolveModel: async (_auth, model) => ({ id: model }),
+    call: async () => new Response(JSON.stringify({ id: "c", model: "spark-x2.6", choices: [{ index: 0, message: { role: "assistant", content: "hi" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }),
+  }))
+  const r2 = await fJson("https://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "GLM-5.3-Flash", messages: [{ role: "user", content: "hi" }], stream: false }),
+  })
+  expect(r2.status).toBe(502)
+  expect((await r2.json()).error.message).toContain("spark-x2.6")
+})
+
+test("model 'auto' is exempt from silent-fallback mismatch abort", async () => {
+  const f = makeFetch(base({
+    resolveModel: async (_auth, model) => ({ id: model }),
+    call: async () => sseWithModel("spark-x2.6"),
+  }))
+  const r = await f("https://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "hi" }], stream: true }),
+  })
+  expect(r.status).toBe(200)
+})

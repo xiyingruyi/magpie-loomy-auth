@@ -31,6 +31,19 @@ const sessionOf = (auth) => (auth?.type === "oauth" ? auth.access : auth?.key) ?
 const profileKey = (auth, model) => `${auth?.userId ?? auth?.uid ?? auth?.accountId ?? ""}:${model}`
 const profileOf = (auth) => (model) => profiles.get(profileKey(auth, model))
 
+// 历史版本离线兜底表中出现过、但上游并不认的旧小写影子 id。
+const LEGACY_SHADOW_IDS = ["glm-5.3-flash", "deepseek-v4-flash"]
+
+// 清理离线兜底表（含旧版本遗留）中上游已下线的影子 id，
+// 防止用户选中后被 Loomy 静默回落成默认 Spark 模型；保留 auto 与用户自定义模型。
+function withoutShadowFallbacks(base, live) {
+  const out = { ...(base ?? {}) }
+  for (const id of [...Object.keys(FALLBACK_MODELS), ...LEGACY_SHADOW_IDS]) {
+    if (id !== "auto" && !live?.[id]) delete out[id]
+  }
+  return out
+}
+
 const accountLabel = (auth) => auth?.accountId || auth?.name || ""
 
 const failedFlow = (error) => ({
@@ -106,6 +119,30 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
     rememberQuota,
     onboardingOn: () => onboardingOn({ magpie }),
   })
+
+  // 对话请求前先对照实时目录：大小写不敏感地归一到真实 id；完全对不上就交回空 id
+  // 由 proxy 拒绝（400），避免上游静默换成 Spark。目录拉不到或请求 auto 时放行不阻塞。
+  async function resolveModelId(auth, requested) {
+    const wanted = String(requested ?? "").trim()
+    if (!wanted || wanted.toLowerCase() === "auto") return { id: wanted }
+    const session = String((await sessionOf(auth)) ?? "").trim()
+    if (!session) return { id: wanted }
+    let live = null
+    try {
+      live = await liveCatalog(session)
+    } catch {
+      live = null
+    }
+    if (!live) return { id: wanted }
+    const chatIds = Object.entries(live)
+      .filter(([, m]) => m?.capabilities?.output?.text !== false)
+      .map(([id]) => id)
+    if (chatIds.includes(wanted)) return { id: wanted }
+    const lower = wanted.toLowerCase()
+    const hit = chatIds.find((id) => id.toLowerCase() === lower)
+    if (hit) return { id: hit, alias: true }
+    return { id: "", available: chatIds.length ? chatIds : Object.keys(live) }
+  }
 
   return {
     config(config) {
@@ -352,7 +389,7 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
         return {
           baseURL: MODEL_BASE(),
           apiKey: session,
-          fetch: makeFetch({ getAuth, sessionOf, profileOf, call: fetch }),
+          fetch: makeFetch({ getAuth, sessionOf, profileOf, resolveModel: resolveModelId, call: fetch }),
         }
       },
 
@@ -384,11 +421,7 @@ export async function LoomyAuthPlugin({ client, magpie } = {}) {
           }
           // 清理上游已下线的静态占位模型（Loomy 对下线 ID 不报错而是静默降级为 spark-x2.6-low），
           // 保留 auto 与用户自己在配置里添加的自定义模型。
-          const out = { ...(provider.models ?? {}), ...live }
-          for (const id of Object.keys(FALLBACK_MODELS)) {
-            if (id !== "auto" && !(id in live)) delete out[id]
-          }
-          return out
+          return { ...withoutShadowFallbacks(provider.models, live), ...live }
         } catch (e) {
           if (e?.signIn === "expired") throw e
           return fellBack({ ...(provider.models ?? {}) })
@@ -430,4 +463,5 @@ export const _internal = {
   NO_WEB_SESSION,
   retryableRefusal,
   bodyCapRefusal,
+  withoutShadowFallbacks,
 }

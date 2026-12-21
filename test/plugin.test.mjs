@@ -647,3 +647,45 @@ test("a single upstream request never outlasts magpie's 20-second hook window", 
   // 留足余量：至少 4 秒给宿主的调度、序列化和回写
   expect(20_000 - REQUEST_TIMEOUT).toBeGreaterThanOrEqual(4_000)
 })
+
+describe("shadow fallback ids & strict model resolution", () => {
+  test("a fallback id missing from the live catalogue is dropped, while auto and user models stay", () => {
+    const base = {
+      "glm-5.3-flash": { name: "GLM 5.3 Flash" },
+      "deepseek-v4-flash": { name: "DeepSeek V4 Flash" },
+      auto: { name: "Auto" },
+      "my-own-model": { name: "Mine" },
+    }
+    const live = { "GLM-5.3-Flash": { name: "GLM-5.3-Flash" } }
+    const out = _internal.withoutShadowFallbacks(base, live)
+    expect(out["glm-5.3-flash"]).toBeUndefined()
+    expect(out["deepseek-v4-flash"]).toBeUndefined()
+    expect(out.auto).toBeDefined()
+    expect(out["my-own-model"]).toBeDefined()
+  })
+
+  test("a fallback id that the live catalogue does carry is kept", () => {
+    const base = { "spark-x": { name: "Spark X2.5" } }
+    expect(_internal.withoutShadowFallbacks(base, { "spark-x": {} })["spark-x"]).toBeDefined()
+  })
+
+  test("loader refuses an unknown model id with 400 and rewrites case-only alias", async () => {
+    const loaded = await plugin.auth.loader(getAuth)
+    const bad = await loaded.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "nonexistent-model-xyz", messages: [{ role: "user", content: "hi" }] }),
+    })
+    expect(bad.status).toBe(400)
+    const err = await bad.json()
+    expect(err.error.message).toContain("spark-x")
+    expect(err.error.message).not.toContain("hy-image")
+
+    // 大小写别名归一为实时目录中的真实 id
+    const aliased = await loaded.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "SPARK-X", messages: [{ role: "user", content: "hi" }], stream: false }),
+    })
+    expect(aliased.status).toBe(200)
+    expect(fake.state.chatCalls.at(-1).body.model).toBe("spark-x")
+  })
+})
